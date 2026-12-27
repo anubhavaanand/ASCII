@@ -57,6 +57,7 @@
 <script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
 <script type="module">
 import * as THREE from 'three';
+import { GLTFLoader } from './vendor/GLTFLoader.js';
 
 /* =====================================================================
    ASCII POST-PROCESS
@@ -607,6 +608,40 @@ const koi = [];
    ===================================================================== */
 const player = new THREE.Group();
 let sword, swingArc;
+let samuraiPivot = null;          // holds the loaded GLB model; swings as one piece
+let samuraiMixer = null, samuraiAction = null, samuraiLoaded = false;
+
+/* the CC0 samurai — loaded lazily, falls back to the procedural build below */
+new GLTFLoader().load('./assets/models/samurai-rigged.glb', (gltf) => {
+  const model = gltf.scene;
+  model.traverse(o => { if (o.isMesh) { o.frustumCulled = false; o.castShadow = false; } });
+
+  // the asset's rest pose is 1.75 units tall; scale it to the grove's figure height.
+  // (an animated skinned mesh has no reliable bounding box, so scale from the asset.)
+  model.scale.setScalar(2.25 / 1.75);
+  model.position.y = 0;
+  model.rotation.y = Math.PI;      // the asset faces +Z; the player faces into the grove
+
+  samuraiPivot = new THREE.Group();
+  samuraiPivot.add(model);
+  player.add(samuraiPivot);
+
+  if (gltf.animations && gltf.animations.length) {
+    samuraiMixer = new THREE.AnimationMixer(model);
+    samuraiAction = samuraiMixer.clipAction(gltf.animations[0]);
+    samuraiAction.play();
+  }
+  samuraiLoaded = true;
+  // the procedural body is only a fallback now
+  for (let i = player.children.length - 1; i >= 0; i--) {
+    const c = player.children[i];
+    if (c !== samuraiPivot && c !== swingArc && !c.isLight) player.remove(c);
+  }
+  sword = null;
+}, undefined, (err) => {
+  console.warn('samurai model failed to load, keeping procedural figure', err);
+});
+
 {
   const cloth = mat(0x39424e, 0x0a1018, 0.30, 0.8);
   const red   = mat(0xc0332a, 0xa02015, 1.0, 0.6);
@@ -1000,15 +1035,26 @@ function tick() {
   if (state.swing > 0) {
     state.swing -= dt;
     const t = 1 - Math.max(0, state.swing) / 0.30;
-    sword.rotation.x = Math.sin(t * Math.PI) * 1.9 - 0.25;
-    sword.rotation.z = 0.35 - t * 1.4;
-    sword.position.y = 1.6 + Math.sin(t * Math.PI) * 0.35;
-    swingArc.material.opacity = Math.sin(t * Math.PI) * 0.85;
+    const swing = Math.sin(t * Math.PI);
+    if (sword) {
+      sword.rotation.x = swing * 1.9 - 0.25;
+      sword.rotation.z = 0.35 - t * 1.4;
+      sword.position.y = 1.6 + swing * 0.35;
+    }
+    if (samuraiPivot) {
+      // the loaded model has its katana in-hand: turn the whole figure through the cut
+      samuraiPivot.rotation.y = -swing * 0.9;
+      samuraiPivot.rotation.z = swing * 0.16;
+    }
+    swingArc.material.opacity = swing * 0.85;
     swingArc.rotation.z = -0.5 + t * 1.2;
   } else {
-    sword.rotation.x = -0.25;
-    sword.rotation.z = 0.35;
-    sword.position.y = 1.6;
+    if (sword) {
+      sword.rotation.x = -0.25;
+      sword.rotation.z = 0.35;
+      sword.position.y = 1.6;
+    }
+    if (samuraiPivot) { samuraiPivot.rotation.y = 0; samuraiPivot.rotation.z = 0; }
     swingArc.material.opacity = 0;
   }
   player.position.y = len > 0 ? Math.abs(Math.sin(state.time * 11)) * 0.06 : 0;
@@ -1068,6 +1114,12 @@ function tick() {
       s.pts.geometry.dispose();
       sparks.splice(i, 1);
     }
+  }
+
+  /* samurai model animation */
+  if (samuraiMixer) {
+    if (samuraiAction) samuraiAction.timeScale = len > 0 ? (dashing ? 1.9 : 1.1) : 0.22;
+    samuraiMixer.update(dt);
   }
 
   /* koi */
