@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Dream Garden — ASCII 3D</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;overflow:hidden;font-family:ui-monospace,Menlo,Consolas,monospace;color:#e8e6ff}
+  #c{display:block;width:100vw;height:100vh;touch-action:none;cursor:crosshair}
+  #ui{position:fixed;left:12px;top:12px;display:flex;gap:8px;font-size:12px;z-index:5}
+  #ui button{background:rgba(10,8,22,.72);color:#e8e6ff;border:1px solid rgba(200,180,255,.35);border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+  #ui button:hover{border-color:#c9a6ff}
+  #hint{position:fixed;left:12px;bottom:12px;font-size:11px;opacity:.55;z-index:5;line-height:1.5}
+  #prompt{position:fixed;left:50%;bottom:18%;transform:translateX(-50%);font-size:14px;letter-spacing:.08em;color:#ffe9a8;text-shadow:0 0 12px #ff9ce0;opacity:0;transition:opacity .15s;pointer-events:none;z-index:6}
+  #prompt.on{opacity:1}
+  #dlg{position:fixed;left:50%;bottom:6%;transform:translateX(-50%);width:min(680px,92vw);background:rgba(8,6,18,.86);border:1px solid rgba(201,166,255,.45);border-radius:10px;padding:16px 18px;box-sizing:border-box;display:none;z-index:7;cursor:pointer;backdrop-filter:blur(4px)}
+  #dlg.on{display:block}
+  #who{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#9fe8ff;margin-bottom:6px}
+  #text{font-size:15px;line-height:1.6;min-height:48px}
+  #more{margin-top:8px;font-size:11px;opacity:.5;text-align:right}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <button id="bAscii">ASCII: on</button>
+  <button id="bWorld">world 1/3</button>
+</div>
+<div id="hint">WASD / arrows — move &nbsp;·&nbsp; drag — look &nbsp;·&nbsp; E — speak &nbsp;·&nbsp; T — toggle ASCII</div>
+<div id="prompt">E — speak</div>
+<div id="dlg"><div id="who"></div><div id="text"></div><div id="more">E / click ▸</div></div>
+
+<script type="module">
+import * as THREE from './vendor/three.module.js';
+
+/* ---------- ASCII post-process settings ---------- */
+const CELL_W = 8, CELL_H = 14;
+const RAMP = ' .:-=+*#%@';        // 0..9
+const EXTRA = '/\\|-';            // 10..13  (edge glyphs)
+const ALL = RAMP + EXTRA;
+const ATLAS_CELL_W = CELL_W * 4, ATLAS_CELL_H = CELL_H * 4;
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+
+/* ---------- font atlas: one row of glyph cells, white on transparent ---------- */
+const atlas = document.createElement('canvas');
+atlas.width = ALL.length * ATLAS_CELL_W;
+atlas.height = ATLAS_CELL_H;
+const actx = atlas.getContext('2d');
+actx.fillStyle = '#fff';
+actx.textAlign = 'center';
+actx.textBaseline = 'middle';
+actx.font = `${Math.floor(ATLAS_CELL_H * 0.82)}px ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace`;
+for (let i = 0; i < ALL.length; i++) {
+  actx.fillText(ALL[i], i * ATLAS_CELL_W + ATLAS_CELL_W / 2, ATLAS_CELL_H / 2 + ATLAS_CELL_H * 0.03);
+}
+const atlasTex = new THREE.CanvasTexture(atlas);
+atlasTex.minFilter = THREE.LinearFilter;
+atlasTex.magFilter = THREE.LinearFilter;
+atlasTex.generateMipmaps = false;
+
+/* ---------- render target (one texel per character cell) ---------- */
+const rt = new THREE.WebGLRenderTarget(1, 1, {
+  minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+  depthBuffer: true, stencilBuffer: false
+});
+
+const passScene = new THREE.Scene();
+const passCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const passMat = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false,
+  uniforms: {
+    uScene:    { value: rt.texture },
+    uAtlas:    { value: atlasTex },
+    uGrid:     { value: new THREE.Vector2(1, 1) },
+    uCell:     { value: new THREE.Vector2(CELL_W, CELL_H) },
+    uAtlasLen: { value: ALL.length },
+    uRampLen:  { value: RAMP.length },
+    uEdge:     { value: 0.22 },
+    uGain:     { value: 1.45 },
+    uBg:       { value: new THREE.Color(0x05060a) }
+  },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `
+    precision highp float;
+    uniform sampler2D uScene, uAtlas;
+    uniform vec2 uGrid, uCell;
+    uniform float uAtlasLen, uRampLen, uEdge, uGain;
+    uniform vec3 uBg;
+
+    float lum(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+    void main(){
+      vec2 cell  = floor(gl_FragCoord.xy / uCell);
+      vec2 c     = (cell + 0.5) / uGrid;
+      vec2 tx    = 1.0 / uGrid;
+
+      vec3 col = pow(texture2D(uScene, c).rgb, vec3(1.0 / 2.2));   // linear RT -> display
+      float l  = lum(col);
+
+      // 4-neighbour gradient -> edge direction glyphs
+      float lL = lum(pow(texture2D(uScene, c - vec2(tx.x, 0.0)).rgb, vec3(1.0/2.2)));
+      float lR = lum(pow(texture2D(uScene, c + vec2(tx.x, 0.0)).rgb, vec3(1.0/2.2)));
+      float lU = lum(pow(texture2D(uScene, c + vec2(0.0, tx.y)).rgb, vec3(1.0/2.2)));
+      float lD = lum(pow(texture2D(uScene, c - vec2(0.0, tx.y)).rgb, vec3(1.0/2.2)));
+      float gx = lR - lL;
+      float gy = lU - lD;
+      float e  = abs(gx) + abs(gy);
+
+      float gi;
+      if (e > uEdge && l > 0.02) {
+        if      (abs(gx) > abs(gy) * 2.2) gi = 12.0;              // '|'
+        else if (abs(gy) > abs(gx) * 2.2) gi = 13.0;              // '-'
+        else                              gi = (gx * gy > 0.0) ? 10.0 : 11.0;  // '/' or '\\'
+      } else {
+        gi = clamp(floor(l * uRampLen * uGain), 0.0, uRampLen - 1.0);
+      }
+
+      vec2 local = fract(gl_FragCoord.xy / uCell);
+      vec2 luv   = local * 0.94 + 0.03;                            // inset to stop atlas bleed
+      vec2 auv   = vec2((gi + luv.x) / uAtlasLen, luv.y);
+      float g    = texture2D(uAtlas, auv).a;
+
+      // glyph tinted with the scene colour, lifted a little for the glow
+      vec3 tint = col * (0.55 + 0.9 * l);
+      gl_FragColor = vec4(uBg * (1.0 - g) + tint * g * 2.1, 1.0);
+    }`
+});
+passScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), passMat));
+
+/* ---------- the 3D scene ---------- */
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x05060a, 10, 42);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, 200);
+camera.rotation.order = 'YXZ';
+camera.position.set(0, 1.7, 6);
+
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x221133, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(6, 12, 8);
+scene.add(sun);
+
+const WORLDS = [
+  { name: 'The Sleeping Garden', sky: 0x0a0716, ground: 0x1b1230, primary: 0xff6ad5, second: 0x62e8ff, accent: 0xffe27a, edge: 0.20 },
+  { name: 'The Paper Sea',       sky: 0x04121a, ground: 0x0e2833, primary: 0x6effc8, second: 0x5aa8ff, accent: 0xffa86b, edge: 0.24 },
+  { name: 'The Lantern Room',    sky: 0x160a08, ground: 0x2e1710, primary: 0xff9a4d, second: 0xff5c7a, accent: 0xfff0b8, edge: 0.18 }
+];
+const DIALOGUE = [
+  [
+    { who: 'The Listener', text: 'You walked here. That means you are made of something.' },
+    { who: 'The Listener', text: 'I keep the garden. The garden keeps me. Fair trade, most days.' },
+    { who: 'The Listener', text: 'There is a ring past the shards. It goes nowhere. It just lets you look closer at here.' },
+    { who: 'The Listener', text: 'Go on. Ask it something.' }
+  ],
+  [
+    { who: 'The Tide', text: 'Everything here is paper, and still it floats. Do not ask me how.' },
+    { who: 'The Tide', text: 'You are the first thing in a while that is not folded.' },
+    { who: 'The Tide', text: 'Take the ring when you find it. It remembers a different light.' }
+  ],
+  [
+    { who: 'The Keeper', text: 'I left a lantern on for someone. I have forgotten who.' },
+    { who: 'The Keeper', text: 'Maybe it was you. You have the look of someone who arrived late.' },
+    { who: 'The Keeper', text: 'Stay a moment. The dark is just a room with the lights off.' }
+  ]
+];
+
+let worldGroup = null, creature = null, gate = null, shards = [];
+const creaturePos = new THREE.Vector3(5, 0, -6);
+
+function std(hex, emissive = 0.35) {
+  return new THREE.MeshStandardMaterial({
+    color: hex, emissive: hex, emissiveIntensity: emissive,
+    roughness: 0.5, metalness: 0.1
+  });
+}
+
+function buildWorld(idx) {
+  if (worldGroup) {
+    worldGroup.traverse(o => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+    });
+    scene.remove(worldGroup);
+  }
+  worldGroup = new THREE.Group();
+  shards = [];
+
+  const p = WORLDS[idx];
+  scene.background = new THREE.Color(p.sky);
+  scene.fog.color.set(p.sky);
+  passMat.uniforms.uBg.value.set(p.sky);
+  passMat.uniforms.uEdge.value = p.edge;
+  sun.color.set(0xffffff);
+
+  /* ground */
+  const ground = new THREE.Mesh(
+    new THREE.CircleGeometry(46, 48),
+    new THREE.MeshStandardMaterial({ color: p.ground, roughness: 1, metalness: 0 })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  worldGroup.add(ground);
+
+  /* floating shards */
+  const geos = [
+    new THREE.IcosahedronGeometry(0.8, 0),
+    new THREE.OctahedronGeometry(0.9, 0),
+    new THREE.TorusGeometry(0.7, 0.18, 6, 12),
+    new THREE.BoxGeometry(0.8, 0.8, 0.8)
+  ];
+  for (let i = 0; i < 18; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r = 6 + Math.random() * 20;
+    const m = new THREE.Mesh(
+      geos[i % geos.length],
+      std(i % 3 === 0 ? p.primary : i % 3 === 1 ? p.second : p.accent, 0.55)
+    );
+    m.position.set(Math.cos(a) * r, 1.2 + Math.random() * 6, Math.sin(a) * r);
+    const s = 0.5 + Math.random() * 1.4;
+    m.scale.setScalar(s);
+    m.userData = { baseY: m.position.y, sp: 0.2 + Math.random() * 0.5, ph: Math.random() * 6.28 };
+    shards.push(m);
+    worldGroup.add(m);
+  }
+
+  /* the ring gate */
+  gate = new THREE.Mesh(
+    new THREE.TorusGeometry(2.3, 0.26, 8, 40),
+    std(p.primary, 1.1)
+  );
+  gate.position.set(0, 2.6, -12);
+  gate.rotation.x = Math.PI / 2;
+  worldGroup.add(gate);
+  const gl = new THREE.PointLight(p.primary, 30, 26);
+  gl.position.copy(gate.position);
+  worldGroup.add(gl);
+
+  /* the creature */
+  creature = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.ConeGeometry(1.0, 2.8, 6), std(p.second, 0.4));
+  body.position.y = 1.4;
+  const head = new THREE.Mesh(new THREE.IcosahedronGeometry(0.78, 1), std(p.accent, 0.9));
+  head.position.y = 3.15;
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(1.05, 0.05, 6, 26), std(p.primary, 1.4));
+  halo.position.y = 3.15;
+  halo.rotation.x = Math.PI / 2.6;
+  const cl = new THREE.PointLight(p.accent, 14, 12);
+  cl.position.set(0, 3.1, 0);
+  creature.add(body, head, halo, cl);
+  for (let k = 0; k < 3; k++) {
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 6), std(p.primary, 1.5));
+    orb.userData = { a: k * 2.1, r: 1.5, y: 2.2 + k * 0.5 };
+    creature.add(orb);
+  }
+  creature.position.copy(creaturePos);
+  worldGroup.add(creature);
+
+  /* a few pillars for depth cues */
+  for (let i = 0; i < 6; i++) {
+    const a = i / 6 * Math.PI * 2 + 0.4;
+    const h = 2.5 + Math.random() * 3;
+    const pil = new THREE.Mesh(new THREE.BoxGeometry(0.7, h, 0.7), std(p.ground, 0.05));
+    pil.position.set(Math.cos(a) * 15, h / 2, Math.sin(a) * 15);
+    worldGroup.add(pil);
+  }
+
+  scene.add(worldGroup);
+  ui.world.textContent = `world ${idx + 1}/3`;
+  currWorld = idx;
+}
+
+/* ---------- state & input ---------- */
+let currWorld = 0;
+let yaw = 0, pitch = 0;
+let asciiOn = true;
+const keys = new Set();
+const touch = { moveId: null, lookId: null, mx: 0, my: 0, lx: 0, ly: 0, dx: 0, dy: 0 };
+const ui = {
+  ascii: document.getElementById('bAscii'),
+  world: document.getElementById('bWorld'),
+  prompt: document.getElementById('prompt'),
+  dlg: document.getElementById('dlg'),
+  who: document.getElementById('who'),
+  text: document.getElementById('text')
+};
+
+let dlgLines = null, dlgIdx = 0;
+
+function openDialogue() {
+  dlgLines = DIALOGUE[currWorld];
+  dlgIdx = 0;
+  showLine();
+}
+function showLine() {
+  const line = dlgLines[dlgIdx];
+  ui.who.textContent = line.who;
+  ui.text.textContent = line.text;
+  ui.dlg.classList.add('on');
+  ui.prompt.classList.remove('on');
+}
+function advanceDialogue() {
+  dlgIdx++;
+  if (dlgIdx >= dlgLines.length) {
+    ui.dlg.classList.remove('on');
+    dlgLines = null;
+  } else showLine();
+}
+function nearCreature() {
+  return camera.position.distanceTo(creaturePos) < 4.2;
+}
+function interact() {
+  if (dlgLines) { advanceDialogue(); return; }
+  if (nearCreature()) openDialogue();
+}
+
+addEventListener('keydown', e => {
+  if (['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.code === 'KeyE') interact();
+  if (e.code === 'KeyT') toggleAscii();
+  if (e.code === 'Digit1') buildWorld(0);
+  if (e.code === 'Digit2') buildWorld(1);
+  if (e.code === 'Digit3') buildWorld(2);
+});
+addEventListener('keyup', e => keys.delete(e.code));
+
+canvas.addEventListener('pointerdown', e => {
+  startAudio();
+  canvas.setPointerCapture(e.pointerId);
+  if (e.pointerType === 'touch' && e.clientX < innerWidth * 0.5 && touch.moveId === null) {
+    touch.moveId = e.pointerId; touch.mx = e.clientX; touch.my = e.clientY;
+  } else {
+    touch.lookId = e.pointerId; touch.lx = e.clientX; touch.ly = e.clientY;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerId === touch.lookId) {
+    yaw   -= (e.clientX - touch.lx) * 0.004;
+    pitch -= (e.clientY - touch.ly) * 0.004;
+    pitch = Math.max(-1.2, Math.min(1.2, pitch));
+    touch.lx = e.clientX; touch.ly = e.clientY;
+  }
+  if (e.pointerId === touch.moveId) {
+    touch.dx = e.clientX - touch.mx;
+    touch.dy = e.clientY - touch.my;
+  }
+});
+function endPointer(e) {
+  if (e.pointerId === touch.moveId) { touch.moveId = null; touch.dx = 0; touch.dy = 0; }
+  if (e.pointerId === touch.lookId) touch.lookId = null;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+
+ui.dlg.addEventListener('click', advanceDialogue);
+ui.ascii.addEventListener('click', toggleAscii);
+ui.world.addEventListener('click', () => buildWorld((currWorld + 1) % WORLDS.length));
+
+function toggleAscii() {
+  asciiOn = !asciiOn;
+  ui.ascii.textContent = `ASCII: ${asciiOn ? 'on' : 'off'}`;
+}
+
+/* ---------- tiny ambient drone ---------- */
+let audioCtx = null;
+function startAudio() {
+  if (audioCtx) return;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const g = audioCtx.createGain(); g.gain.value = 0.035;
+    const o1 = audioCtx.createOscillator(); o1.type = 'sine'; o1.frequency.value = 82;
+    const o2 = audioCtx.createOscillator(); o2.type = 'sine'; o2.frequency.value = 123;
+    const lfo = audioCtx.createOscillator(); lfo.frequency.value = 0.07;
+    const lg = audioCtx.createGain(); lg.gain.value = 0.02;
+    lfo.connect(lg); lg.connect(g.gain);
+    o1.connect(g); o2.connect(g); g.connect(audioCtx.destination);
+    o1.start(); o2.start(); lfo.start();
+  } catch { /* audio is optional */ }
+}
+
+/* ---------- resize ---------- */
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  const gw = Math.max(1, Math.ceil(innerWidth / CELL_W));
+  const gh = Math.max(1, Math.ceil(innerHeight / CELL_H));
+  rt.setSize(gw, gh);
+  passMat.uniforms.uGrid.value.set(gw, gh);
+  passMat.uniforms.uCell.value.set(innerWidth / gw, innerHeight / gh);
+}
+addEventListener('resize', resize);
+
+/* ---------- game loop ---------- */
+let last = performance.now();
+function tick(t) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (t - last) / 1000);
+  last = t;
+  const time = t / 1000;
+
+  /* movement */
+  let fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+  let strafe = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+  if (touch.moveId !== null) {
+    fwd    += Math.max(-1, Math.min(1, -touch.dy / 70));
+    strafe += Math.max(-1, Math.min(1,  touch.dx / 70));
+  }
+  if (dlgLines) { fwd = 0; strafe = 0; }
+  const speed = 3.6;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  camera.position.x += (-sy * fwd + cy * strafe) * speed * dt;
+  camera.position.z += (-cy * fwd - sy * strafe) * speed * dt;
+  const rad = Math.hypot(camera.position.x, camera.position.z);
+  if (rad > 40) { camera.position.x *= 40 / rad; camera.position.z *= 40 / rad; }
+  camera.position.y = 1.7;
+  camera.rotation.y = yaw;
+  camera.rotation.x = pitch;
+
+  /* world animation */
+  for (const s of shards) {
+    s.position.y = s.userData.baseY + Math.sin(time * s.userData.sp + s.userData.ph) * 0.4;
+    s.rotation.x += dt * 0.25;
+    s.rotation.y += dt * 0.35;
+  }
+  if (gate) {
+    gate.rotation.z += dt * 0.3;
+    gate.position.y = 2.6 + Math.sin(time * 0.6) * 0.25;
+  }
+  if (creature) {
+    creature.rotation.y = Math.atan2(camera.position.x - creature.position.x, camera.position.z - creature.position.z);
+    creature.children.forEach((c, i) => {
+      if (c.userData && c.userData.a !== undefined) {
+        c.userData.a += dt * 0.9;
+        c.position.set(Math.cos(c.userData.a) * c.userData.r, c.userData.y, Math.sin(c.userData.a) * c.userData.r);
+      }
+    });
+  }
+
+  /* prompt */
+  const near = nearCreature() && !dlgLines;
+  ui.prompt.classList.toggle('on', near);
+
+  /* render */
+  if (asciiOn) {
+    renderer.setRenderTarget(rt);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(passScene, passCam);
+  } else {
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+  }
+}
+
+/* ---------- go ---------- */
+resize();
+buildWorld(0);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
