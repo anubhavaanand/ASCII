@@ -206,14 +206,18 @@ const passMat = new THREE.ShaderMaterial({
       float eL = abs(lum(cR) - lum(cL)) + abs(lum(cU) - lum(cD));
 
       float l0 = lum(c);
+      // brightest channel rather than luma: the red lacquer armour is dark in
+      // luma but reads bright, and the ground sits at ~0.18 max channel
+      float lmax = max(c.r, max(c.g, c.b));
+      // subtract the ground's own level so only lit things get ink
+      float tone = clamp((lmax - 0.20) * 2.6, 0.0, 1.0);
       float edge = max(step(uEdge, eD), max(step(uEdge * 1.7, eC), step(0.90, eL)));
 
       bool isSky = z >= 0.99999;
-      // near things get ink; the far ground dissolves into the night
+      // near things get ink; the distance dissolves into the night
       float near = 1.0 - smoothstep(16.0, 52.0, d);
+      tone *= near;
       vec3 sat = max(mix(vec3(l0), c, 1.7), vec3(0.0));
-      // the grove is lit low: lift luminance so forms land mid-ramp, not near-black
-      float tone = clamp(pow(l0 * 2.1, 0.95), 0.0, 1.0) * near;
 
       float gi = 0.0;
       vec3 tint = uSky;
@@ -233,11 +237,12 @@ const passMat = new THREE.ShaderMaterial({
         float w  = clamp(floor(tone * 3.2), 0.0, 3.0);
         gi = uStrokeBase + ai * 4.0 + w;
         tint = mix(sat, vec3(1.0), 0.28) * 1.5;
-      } else if (tone > 0.40) {
-        // fill: ordered dither keeps the silhouette solid, then thins out at its edge
-        if (hash21(cell * 2.3 + 7.7) < (tone - 0.40) * uFill * 3.6) {
+      } else if (tone > 0.10) {
+        // fill: solid where lit, thinning only at the faint rim
+        float solid = smoothstep(0.10, 0.62, tone);
+        if (hash21(cell * 2.3 + 7.7) < solid) {
           gi = clamp(floor(tone * (uRampLen - 1.0)) + 1.0, 1.0, uRampLen - 1.0);
-          tint = sat * (0.62 + tone * 0.85);
+          tint = sat * (0.85 + tone * 0.8);
         }
       }
 
@@ -996,8 +1001,12 @@ function resize() {
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
-  const gw = Math.max(1, Math.ceil(innerWidth / CELL_W));
-  const gh = Math.max(1, Math.ceil(innerHeight / CELL_H));
+  // the glyph cell scales with the viewport so the grove keeps roughly the
+  // same number of characters across a phone panel and a desktop window
+  const cw = Math.max(4, Math.min(9, Math.round(innerWidth / 130)));
+  const ch = Math.round(cw / (CELL_W / CELL_H));
+  const gw = Math.max(1, Math.ceil(innerWidth / cw));
+  const gh = Math.max(1, Math.ceil(innerHeight / ch));
   rt.setSize(gw * SUPER, gh * SUPER);
   passMat.uniforms.uGrid.value.set(gw, gh);
   passMat.uniforms.uCell.value.set(innerWidth / gw, innerHeight / gh);
