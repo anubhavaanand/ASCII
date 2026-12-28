@@ -159,7 +159,10 @@ const passMat = new THREE.ShaderMaterial({
     uSky: { value: new THREE.Color(0x050c09) },
     uFill: { value: 0.14 },
     uDust: { value: 0.006 },
-    uSuper: { value: SUPER }
+    uSuper: { value: SUPER },
+    uMoon: { value: new THREE.Vector2(0.5, 0.5) },
+    uMoonR: { value: 0.06 },
+    uAspect: { value: 1.0 }
   },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
   fragmentShader: `
@@ -168,6 +171,8 @@ const passMat = new THREE.ShaderMaterial({
     uniform vec2 uGrid, uCell;
     uniform float uNear, uFar, uTime, uEdge, uRampLen, uStrokeBase, uAmbBase, uGlyphLen, uSuper;
     uniform float uFill, uDust;
+    uniform vec2 uMoon;
+    uniform float uMoonR, uAspect;
     uniform vec3 uSky;
 
     float hash21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -223,8 +228,18 @@ const passMat = new THREE.ShaderMaterial({
       vec3 tint = uSky;
 
       if (isSky) {
-        // the vault of the night: nearly empty, a few drifting motes
-        if (hash21(cell * 3.1) > 1.0 - uDust) {
+        // the moon: a disc of dense glyphs in the sky, drawn by the shader
+        float md = length((uv - uMoon) * vec2(uAspect, 1.0));
+        if (uMoonR > 0.0 && md < uMoonR) {
+          float rim = smoothstep(uMoonR, uMoonR * 0.86, md);
+          float crater = hash21(floor(cell * vec2(0.7, 1.0)));
+          float keep = rim * 0.75 + crater * 0.35;
+          if (hash21(cell * 5.3 + 2.1) < keep) {
+            gi = clamp(floor((0.45 + crater * 0.35) * uRampLen), 1.0, uRampLen - 1.0);
+            tint = vec3(0.72, 0.80, 0.95) * (0.75 + rim * 0.5);
+          }
+        } else if (hash21(cell * 3.1) > 1.0 - uDust) {
+          // the vault of the night: nearly empty, a few drifting motes
           gi = uAmbBase + floor(hash21(cell + 9.1) * 4.0);
           tint = uSky * 2.2 + vec3(0.02);
         }
@@ -279,16 +294,10 @@ scene.add(moon);
 const mat = (hex, em = 0x000000, ei = 0, rough = 0.85) =>
   new THREE.MeshStandardMaterial({ color: hex, emissive: em, emissiveIntensity: ei, roughness: rough, metalness: 0.04 });
 
-/* ---- moon: the anchor of the wide shot ---- */
-{
-  const moonDisc = new THREE.Mesh(
-    new THREE.CircleGeometry(4.5, 24),
-    new THREE.MeshBasicMaterial({ color: 0xdfeeff, fog: false })
-  );
-  moonDisc.position.set(-26, 34, -72);
-  moonDisc.lookAt(0, 4, 0);
-  scene.add(moonDisc);
-}
+/* ---- moon: drawn by the ASCII pass as a disc of glyphs ----
+   Its direction in the sky is a fixed world vector; every frame the shader gets
+   that point projected into screen space. */
+const MOON_DIR = new THREE.Vector3(-26, 40, -72).normalize();
 
 /* ---- ground: dark, gently rolling ---- */
 {
@@ -494,16 +503,44 @@ for (let i = 0; i < 4; i++) {
 
 /* ---- lanterns ---- */
 const lanterns = [];
-for (const [x, z] of [[4, -6], [-3, -13], [7, -17], [-8, -3], [2.5, -2.5], [-6, -21]]) {
-  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 3.1, 6), mat(0x2a1e12));
-  post.position.set(x, 1.55, z);
-  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.33, 8, 6), mat(0xffb648, 0xffa030, 1.6, 0.4));
-  bulb.position.set(x, 3.2, z);
-  const light = new THREE.PointLight(0xffa84d, 30, 20);
-  light.position.set(x, 3.2, z);
-  scene.add(post, bulb, light);
-  lanterns.push(bulb);
+const LANTERN_SPOTS = [[4, -6], [-3, -13], [7, -17], [-8, -3], [2.5, -2.5], [-6, -21]];
+let lanternTpl = null;
+
+function makeLanterns(tpl) {
+  for (const [x, z] of LANTERN_SPOTS) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 3.1, 6), mat(0x2a1e12));
+    post.position.set(x, 1.55, z);
+    scene.add(post);
+
+    let bulb;
+    if (tpl) {
+      const obj = tpl.clone(true);
+      obj.position.set(x, 3.2, z);
+      obj.scale.setScalar(0.8);
+      scene.add(obj);
+      bulb = obj;
+    } else {
+      bulb = new THREE.Mesh(new THREE.SphereGeometry(0.33, 8, 6), mat(0xffb648, 0xffa030, 1.6, 0.4));
+      bulb.position.set(x, 3.2, z);
+      scene.add(bulb);
+    }
+
+    const light = new THREE.PointLight(0xffa84d, 30, 20);
+    light.position.set(x, 3.2, z);
+    scene.add(light);
+    bulb.userData.baseScale = tpl ? 0.8 : 1;
+    lanterns.push(bulb);
+  }
 }
+makeLanterns(null);
+
+new GLTFLoader().load('./assets/models/japanese-lantern.glb', (gltf) => {
+  // swap the procedural bulbs for the CC0 lantern, keeping positions and lights
+  for (const l of lanterns) scene.remove(l);
+  lanterns.length = 0;
+  lanternTpl = gltf.scene;
+  makeLanterns(lanternTpl);
+}, undefined, (err) => console.warn('lantern model failed to load', err));
 
 /* ---- fireflies ---- */
 const flyGeo = new THREE.BufferGeometry();
@@ -554,33 +591,115 @@ scene.add(flies);
 /* ---- bamboo grove ---- */
 const bamboos = [];
 const SEG = 1.0;
+
+function clipGeometryY(geo, cutY, keepBelow) {
+  const src = geo.index ? geo.toNonIndexed() : geo;
+  const pos = src.attributes.position, nor = src.attributes.normal, uv = src.attributes.uv;
+  const outP = [], outN = [], outU = [];
+  const f = (y) => keepBelow ? (cutY - y) : (y - cutY);
+  const v = [];
+  for (let i = 0; i < pos.count; i += 3) {
+    v.length = 0;
+    for (let k = 0; k < 3; k++) {
+      const j = i + k;
+      v.push({
+        x: pos.getX(j), y: pos.getY(j), z: pos.getZ(j),
+        nx: nor ? nor.getX(j) : 0, ny: nor ? nor.getY(j) : 1, nz: nor ? nor.getZ(j) : 0,
+        u: uv ? uv.getX(j) : 0, w: uv ? uv.getY(j) : 0
+      });
+    }
+    const kept = [];
+    for (let k = 0; k < 3; k++) {
+      const a = v[k], b = v[(k + 1) % 3];
+      const fa = f(a.y), fb = f(b.y);
+      if (fa >= 0) kept.push(a);
+      if ((fa > 0 && fb < 0) || (fa < 0 && fb > 0)) {
+        const t = fa / (fa - fb);
+        kept.push({
+          x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t,
+          nx: a.nx + (b.nx - a.nx) * t, ny: a.ny + (b.ny - a.ny) * t, nz: a.nz + (b.nz - a.nz) * t,
+          u: a.u + (b.u - a.u) * t, w: a.w + (b.w - a.w) * t
+        });
+      }
+    }
+    for (let k = 1; k + 1 < kept.length; k++) {
+      for (const q of [kept[0], kept[k], kept[k + 1]]) {
+        outP.push(q.x, q.y, q.z);
+        outN.push(q.nx, q.ny, q.nz);
+        outU.push(q.u, q.w);
+      }
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(outP, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(outN, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(outU, 2));
+  return g;
+}
+
+/* the CC0 bamboo — loaded once, then every stalk is an instance of it */
+let bambooTpl = null;
+new GLTFLoader().load('./assets/models/bamboo-stalk.glb', (gltf) => {
+  let mesh = null;
+  gltf.scene.updateWorldMatrix(true, true);
+  gltf.scene.traverse(o => { if (o.isMesh && !mesh) mesh = o; });
+  if (!mesh) return;
+  const geo = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld);
+  geo.computeBoundingBox();
+  const bb = geo.boundingBox;
+  geo.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
+  geo.computeBoundingBox();
+  const h = geo.boundingBox.max.y;
+  bambooTpl = { geo, height: h, mat: mesh.material };
+  // swap the procedural grove for the model, keeping every stalk's position
+  for (const b of [...bamboos]) {
+    scene.remove(b.group);
+    bamboos.splice(bamboos.indexOf(b), 1);
+    makeBamboo(b.x, b.z, b.n);
+  }
+}, undefined, (err) => console.warn('bamboo model failed to load', err));
+
 function makeBamboo(x, z, n = 6) {
   const g = new THREE.Group();
-  const stalk = mat(0x2f7c42, 0x1e6e36, 0.55, 0.6);
-  const ringM = mat(0x8bd894, 0x4ac468, 0.85, 0.4);
   const segs = [];
-  for (let i = 0; i < n; i++) {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.20, SEG * 0.97, 8), stalk);
-    m.position.y = i * SEG + 0.5;
+  let isModel = false;
+
+  if (bambooTpl) {
+    // CC0 bamboo stalk: one continuous mesh, scaled to the stalk's segment count
+    const geo = bambooTpl.geo;
+    const s = n / bambooTpl.height;
+    const m = new THREE.Mesh(geo, bambooTpl.mat);
+    m.scale.setScalar(s);
+    m.userData.stalkGeo = geo;
     g.add(m); segs.push(m);
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.20, 0.035, 4, 12), ringM);
-    ring.rotation.x = Math.PI / 2;
-    ring.position.y = i * SEG + 1.0;
-    g.add(ring); segs.push(ring);
+    isModel = true;
+  } else {
+    const stalk = mat(0x2f7c42, 0x1e6e36, 0.55, 0.6);
+    const ringM = mat(0x8bd894, 0x4ac468, 0.85, 0.4);
+    for (let i = 0; i < n; i++) {
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.20, SEG * 0.97, 8), stalk);
+      m.position.y = i * SEG + 0.5;
+      g.add(m); segs.push(m);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.20, 0.035, 4, 12), ringM);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = i * SEG + 1.0;
+      g.add(ring); segs.push(ring);
+    }
+    const top = new THREE.Mesh(new THREE.ConeGeometry(0.55, 1.3, 6), stalk);
+    top.position.y = n + 0.55;
+    g.add(top); segs.push(top);
+    for (let k = 0; k < 3; k++) {
+      const lf = new THREE.Mesh(new THREE.ConeGeometry(0.20, 1.1, 4), stalk);
+      lf.position.set(Math.cos(k * 2.1) * 0.55, n + 1.0, Math.sin(k * 2.1) * 0.55);
+      lf.rotation.z = Math.cos(k * 2.1) * 0.9;
+      lf.rotation.x = Math.sin(k * 2.1) * 0.9;
+      g.add(lf); segs.push(lf);
+    }
   }
-  const top = new THREE.Mesh(new THREE.ConeGeometry(0.55, 1.3, 6), stalk);
-  top.position.y = n + 0.55;
-  g.add(top); segs.push(top);
-  for (let k = 0; k < 3; k++) {
-    const lf = new THREE.Mesh(new THREE.ConeGeometry(0.20, 1.1, 4), stalk);
-    lf.position.set(Math.cos(k * 2.1) * 0.55, n + 1.0, Math.sin(k * 2.1) * 0.55);
-    lf.rotation.z = Math.cos(k * 2.1) * 0.9;
-    lf.rotation.x = Math.sin(k * 2.1) * 0.9;
-    g.add(lf); segs.push(lf);
-  }
+
   g.position.set(x, 0, z);
   scene.add(g);
-  const b = { group: g, segs, x, z, n, top: n, regrow: 0, shake: 0 };
+  const b = { group: g, segs, x, z, n, top: n, regrow: 0, shake: 0, model: isModel };
   bamboos.push(b);
   return b;
 }
@@ -963,23 +1082,48 @@ function attack() {
   const { good } = scoreCut(f, 1);
   const cutIdx = Math.min(b.n - 1, Math.max(0, Math.floor(f * b.n)));
 
-  b.segs.forEach(m => {
-    const y = m.position.y - 0.5;
-    if (y >= cutIdx - 0.01) {
-      const world = m.getWorldPosition(new THREE.Vector3());
-      b.group.remove(m);
-      scene.add(m);
-      m.position.copy(world);
-      fallers.push({
-        mesh: m,
-        vy: 0.5 + Math.random() * 0.8,
-        vx: (Math.random() - 0.5) * 1.4,
-        vz: (Math.random() - 0.5) * 1.4,
-        spin: (Math.random() - 0.5) * 6,
-        life: 3.5
-      });
-    }
-  });
+  if (b.model) {
+    // one continuous mesh: clip the upper part off and let it fall
+    const m = b.segs[0];
+    const s = m.scale.y;
+    const cutY = (0.15 + f * b.n) / s;          // cut height in model space
+    const whole = m.userData.stalkGeo;
+    const stumpGeo = clipGeometryY(whole, cutY, true);
+    const topGeo = clipGeometryY(whole, cutY, false);
+    m.geometry = stumpGeo;
+
+    const topMesh = new THREE.Mesh(topGeo, m.material);
+    topMesh.scale.copy(m.scale);
+    const world = new THREE.Vector3(b.x, cutY * s, b.z);
+    scene.add(topMesh);
+    topMesh.position.copy(world);
+    fallers.push({
+      mesh: topMesh,
+      vy: 0.5 + Math.random() * 0.8,
+      vx: (Math.random() - 0.5) * 1.4,
+      vz: (Math.random() - 0.5) * 1.4,
+      spin: (Math.random() - 0.5) * 2.2,
+      life: 3.5
+    });
+  } else {
+    b.segs.forEach(m => {
+      const y = m.position.y - 0.5;
+      if (y >= cutIdx - 0.01) {
+        const world = m.getWorldPosition(new THREE.Vector3());
+        b.group.remove(m);
+        scene.add(m);
+        m.position.copy(world);
+        fallers.push({
+          mesh: m,
+          vy: 0.5 + Math.random() * 0.8,
+          vx: (Math.random() - 0.5) * 1.4,
+          vz: (Math.random() - 0.5) * 1.4,
+          spin: (Math.random() - 0.5) * 6,
+          life: 3.5
+        });
+      }
+    });
+  }
   b.top = cutIdx;
   b.regrow = 9;
   b.shake = 0.35;
@@ -1162,7 +1306,7 @@ function tick() {
     }
     p.needsUpdate = true;
   }
-  lanterns.forEach((l, i) => l.scale.setScalar(1 + Math.sin(state.time * 3 + i) * 0.08));
+  lanterns.forEach((l, i) => l.scale.setScalar((l.userData.baseScale || 1) * (1 + Math.sin(state.time * 3 + i) * 0.08)));
 
   /* petals drift down and wrap */
   {
@@ -1198,6 +1342,13 @@ function tick() {
   }
 
   passMat.uniforms.uTime.value = state.time;
+  {
+    const m = MOON_DIR.clone().multiplyScalar(60).add(camera.position).project(camera);
+    const onScreen = m.z < 1;
+    passMat.uniforms.uMoon.value.set(m.x * 0.5 + 0.5, m.y * 0.5 + 0.5);
+    passMat.uniforms.uMoonR.value = onScreen ? 0.095 : 0;
+    passMat.uniforms.uAspect.value = innerWidth / innerHeight;
+  }
 
   if (RAW_VIEW) {
     renderer.setRenderTarget(null);
